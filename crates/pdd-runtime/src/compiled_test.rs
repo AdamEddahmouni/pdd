@@ -10,6 +10,7 @@ pub mod checks;
 pub mod ergonomics;
 pub mod exact_json;
 pub mod probe;
+pub mod probe_run;
 pub mod target_both;
 pub mod transports;
 
@@ -63,6 +64,10 @@ pub struct RecordedRunEntry {
     pub words: Vec<String>,
     pub input: ExactValue,
     pub input_schema: Value,
+    /// What the transport actually returned for this step, when it was executed.
+    /// Kept beside the graded report so callers (differential probes) can read
+    /// raw observations without re-running the step.
+    pub outcome: Option<TransportOutcome>,
 }
 
 pub struct CodeTestExecution {
@@ -1117,7 +1122,9 @@ pub fn execute_code_test_report(
                 continue;
             }
 
+            let mut run_index = None;
             if plan.kind == "cli" || plan.kind == "http" {
+                run_index = Some(runs.len());
                 runs.push(RecordedRunEntry {
                     story: story.clone(),
                     scenario: test.path().to_string(),
@@ -1137,6 +1144,7 @@ pub fn execute_code_test_report(
                     words: plan.binding.command.clone().unwrap_or_default(),
                     input: resolved_input.clone(),
                     input_schema: plan.input_schema.clone(),
+                    outcome: None,
                 });
             }
 
@@ -1203,6 +1211,11 @@ pub fn execute_code_test_report(
                     reason: format!("Unsupported target kind \"{other}\"."),
                 },
             };
+            if let Some(index) = run_index {
+                if let Some(entry) = runs.get_mut(index) {
+                    entry.outcome = Some(outcome.clone());
+                }
+            }
 
             match outcome {
                 TransportOutcome::NotRun { reason } => {

@@ -23,8 +23,9 @@ use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EX
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::{
     is_valid_uuid, run_blind_build, run_check, run_check_ext, run_compiled_test_with_verbose,
-    run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CheckOptions,
-    CheckOptionsExt, LiveLocalOptions, ServeOptions, TargetBothOptions, TryOptions, TryOptionsExt,
+    run_differential_probe, run_request_mode, run_target_both, run_try_ext, BlindBuildOptions,
+    CheckOptions, CheckOptionsExt, LiveLocalOptions, ProbeOptions, ServeOptions, TargetBothOptions,
+    TryOptions, TryOptionsExt,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -720,6 +721,29 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         }
     }
 
+    let probe_flags = [
+        "--save-probes",
+        "--probe-seed",
+        "--probe-limit",
+        "--probe-max",
+        "--probe-repeats",
+        "--no-minimize",
+    ];
+    let any_probe_flag = has_flag(&plan.options, "--probe")
+        || probe_flags
+            .iter()
+            .any(|flag| plan.options.contains_key(*flag));
+    if any_probe_flag && !has_flag(&plan.options, "--probe") {
+        write_stderr_safe(
+            "--save-probes, --probe-seed, --probe-limit, --probe-max, --probe-repeats and --no-minimize require --probe.\n",
+        );
+        return 2;
+    }
+    if has_flag(&plan.options, "--probe") && opt_str(&plan.options, "--target") != Some("both") {
+        write_stderr_safe("--probe requires --target both.\n");
+        return 2;
+    }
+
     if has_flag(&plan.options, "--blind-build") {
         let disallowed = plan.options.keys().any(|k| {
             !matches!(
@@ -791,11 +815,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--fresh"
                     | "--max-calls"
                     | "--timeout"
+                    | "--probe"
+                    | "--save-probes"
+                    | "--probe-seed"
+                    | "--probe-limit"
+                    | "--probe-max"
+                    | "--probe-repeats"
+                    | "--no-minimize"
             )
         });
         if disallowed {
             write_stderr_safe(
-                "pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --verbose and Story selections.\n",
+                "pdd test --target both accepts only --fresh, --max-calls, --timeout, --json, --verbose, --probe, --save-probes, --probe-seed, --probe-limit, --probe-max, --probe-repeats, --no-minimize and Story selections.\n",
             );
             return 2;
         }
@@ -807,6 +838,23 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             max_calls: opt_u64(&plan.options, "--max-calls"),
             timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
         };
+        if has_flag(&plan.options, "--probe") {
+            let probe_opts = ProbeOptions {
+                json: tb_opts.json,
+                save_probes: has_flag(&plan.options, "--save-probes"),
+                fresh: tb_opts.fresh,
+                verbose: tb_opts.verbose,
+                seed: opt_u64(&plan.options, "--probe-seed").unwrap_or(0),
+                max_per_step: opt_u64(&plan.options, "--probe-limit").unwrap_or(12) as usize,
+                max_total: opt_u64(&plan.options, "--probe-max").unwrap_or(60) as usize,
+                repeats: opt_u64(&plan.options, "--probe-repeats").unwrap_or(1) as u32,
+                minimize: !has_flag(&plan.options, "--no-minimize"),
+                max_prompt_calls: tb_opts.max_calls.unwrap_or(60),
+                timeout_secs: tb_opts.timeout_secs,
+                ports: tb_opts.ports.clone(),
+            };
+            return run_differential_probe(opts.cwd, &plan.operands, &probe_opts, opts.env);
+        }
         return run_target_both(opts.cwd, &plan.operands, &tb_opts, opts.env);
     }
 

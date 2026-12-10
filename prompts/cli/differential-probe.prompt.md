@@ -1,6 +1,6 @@
 # Differential probe
 
-Own `crates/pdd-runtime/src/compiled_test/probe.rs`, the pure engine behind `pdd test --target both --probe`. It looks for inputs where the Prompt Interpreter and the declared code disagree on inputs no Story step covers (#3762), then records reproducible evidence. It never decides which side is right.
+Own `crates/pdd-runtime/src/compiled_test/probe.rs` (the pure engine) and `crates/pdd-runtime/src/compiled_test/probe_run.rs` (product orchestration) behind `pdd test --target both --probe`. It looks for inputs where the Prompt Interpreter and the declared code disagree on inputs no Story step covers (#3762), then records reproducible evidence. It never decides which side is right.
 
 ## Domain decisions
 
@@ -53,6 +53,22 @@ pub fn receipt_json(receipt: &ProbeReceipt) -> ExactValue
 - `run_campaign` clamps `repeats` to 1..=10, and checks `max_prompt_calls` before every prompt-side call (an exhausted budget yields an `unavailable` observation rather than a call). Prompt repeats stop early after an `unavailable`, `timed-out`, or `invalid-input` observation. Only a `Mismatch` is minimized, and minimization's own prompt calls come from the same budget. The result records the original probe input and the last observation of each side; `CampaignStats` counts every prompt and code call actually made and every mismatch that shrank.
 - `receipt_json` emits `{"schema_version":"pdd.probe.v1",...}` with exact inputs and observations, and `counts` recomputed from `results`.
 
+## Product workflow
+
+`pdd test --target both [STORY...] --probe [--save-probes] [--max-calls N] [--json]`
+
+The full option set is `--probe-seed N`, `--probe-limit N`, `--probe-max N`, `--probe-repeats N`, `--no-minimize` and `--timeout MIN` beside the flags above; `pdd test --help --all` lists them.
+
+- `--probe` is opt-in and requires `--target both`. Without it, `--target both` behaves exactly as before. `--save-probes`, `--probe-seed`, `--probe-limit`, `--probe-max`, `--probe-repeats` and `--no-minimize` require `--probe`.
+- `--max-calls` is a hard prompt-call budget shared by the initial evaluation, repeats and minimization. `--probe-limit` caps probes per Story step, `--probe-max` caps the campaign, and generation is also capped by the remaining budget. Code-side calls are counted separately and are free of AI cost.
+- The base inputs come from the selected Story's compiled steps. A step whose input still contains a `$ref` is skipped with a reason: probes run from the scenario's initial state, not from a replayed prefix. Structurally invalid inputs are generated and labeled, but the code transport refuses to execute them; only the interpreter can exercise their error handling.
+- The probe steps run as a temporary authored scenario named `tests/<story>.pdd-probe-<pid>-<n>.json`, which is removed on every exit. Discovery matches it to the Story by basename. Each step keeps its base entry and operation and carries two `not_equals` capture checks against a sentinel no real observation can equal, so each side records its actual result without being pushed toward an expected answer.
+- Both sides run through the supported product paths: the code side through the ordinary compiled code test, and the prompt side through the ordinary interpreter Check. A side that did not run is reported as unavailable with its real reason; it never becomes agreement. Mock, recorded and actual observations are never conflated, and the receipt's `prompt_side`/`code_side` labels say where the observations came from.
+- The comparison projects each side to text when text is exposed (a CLI envelope projects to stderr when it failed and to stdout otherwise), normalizes line endings only, and otherwise compares structured results exactly. A shape that cannot be projected is `unknown`, and both raw observations stay in the receipt. A mismatch means the sides disagree; it does not prove the code wrong.
+- `--probe-repeats` evaluates each probe more than once; self-disagreement on either side is `intermittent` before any cross-side verdict.
+- `--save-probes` appends only disagreeing inputs to `tests/<story>.probes.json` as steps with no checks, deduplicated by entry, operation and input. It never edits the Story, never rewrites an existing step, and never invents an expected value: the developer decides which behavior is correct first. Existing steps in that file are preserved.
+- Rule attribution is not claimed. A probe's origin is the structural path and label that produced it (or the seed), and a probe is never attributed to a prompt rule unless the source actually established that link.
+
 ## Dependencies
 
-- [Compiled Story checks](compiled-test.prompt.md) supplies the exact-JSON value type (`ExactValue`, `exact_deep_eq`, `stringify_exact_json`) and the code-test report this engine annotates.
+- [Compiled Story checks](compiled-test.prompt.md) supplies the exact-JSON value type (`ExactValue`, `exact_deep_eq`, `stringify_exact_json`), the code-test report and the step transports this engine annotates.

@@ -16,5 +16,6 @@ pub use bridge::{
     TryOptions, TryOptionsExt,
 };
 pub use compiled_test::blind_build::{run_blind_build, BlindBuildOptions};
+pub use compiled_test::probe_run::{run_differential_probe, ProbeOptions};
 pub use compiled_test::target_both::{run_target_both, TargetBothOptions};
 pub use compiled_test::{run_compiled_test, run_compiled_test_ext, run_compiled_test_with_verbose};
