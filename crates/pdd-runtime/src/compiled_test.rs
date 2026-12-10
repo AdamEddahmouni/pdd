@@ -9,6 +9,7 @@ pub mod blind_build;
 pub mod checks;
 pub mod ergonomics;
 pub mod exact_json;
+pub mod probe;
 pub mod target_both;
 pub mod transports;
 
