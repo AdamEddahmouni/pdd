@@ -11,7 +11,8 @@ import {
   createClientJitHost, findRoot, hasHostedCheckEntry, hostedCheck, loadRuntimeClient, locate, operationTarget, projectFor, workspaceFor,
 } from '../runtime-jit/bridge.mjs';
 import {
-  createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
+  createPddModuleHost, detectProvider, executableCandidates, findExecutable, findPython,
+  isWindowsStoreAlias, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
 } from '../runtime-jit/module-host.mjs';
 import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
 import { proveOptionA, runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
@@ -810,4 +811,48 @@ test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT la
     { root: noEntry, stories: [], env: {}, stateDir: noEntry, origin: 'http://127.0.0.1:1', token: 't', stderr: { write() {} } },
   );
   assert.equal(unavailable.error?.code, 'hosted-check-unavailable');
+});
+
+test('Windows executable lookup honors PATHEXT and never doubles an extension', () => {
+  const env = { PATH: join('/tools', 'bin'), PATHEXT: '.EXE;.CMD' };
+  assert.deepEqual(executableCandidates('python3', env, 'win32'),
+    [join('/tools/bin', 'python3.EXE'), join('/tools/bin', 'python3.CMD')]);
+  assert.deepEqual(executableCandidates('python3.exe', env, 'win32'), [join('/tools/bin', 'python3.exe')]);
+  assert.deepEqual(executableCandidates('python3', env, 'linux'), [join('/tools/bin', 'python3')]);
+  // An explicit relative path is not searched; an absolute one is used as written.
+  assert.deepEqual(executableCandidates('./python3', env, 'win32'), []);
+  assert.deepEqual(executableCandidates(join('/opt', 'python3'), env, 'win32'), [join('/opt', 'python3')]);
+});
+
+test('Windows Store app-execution aliases are recognized as aliases', () => {
+  assert.equal(isWindowsStoreAlias('C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe'), true);
+  assert.equal(isWindowsStoreAlias('/home/me/Microsoft/WindowsApps/python3'), true);
+  assert.equal(isWindowsStoreAlias(join('/tools', 'bin', 'python3')), false);
+  assert.equal(isWindowsStoreAlias(null), false);
+});
+
+test('findPython prefers python3 and falls back to python on Windows only', t => {
+  const dir = scratch(t);
+  const exe = name => join(dir, process.platform === 'win32' ? name + '.EXE' : name);
+  const env = { PATH: dir, PATHEXT: '.EXE' };
+  const python = exe('python'), python3 = exe('python3');
+  writeFileSync(python, '');
+  if (process.platform !== 'win32') chmodSync(python, 0o755);
+  assert.equal(findPython(env, 'win32'), python);
+  assert.equal(findPython(env, 'linux'), null);
+  writeFileSync(python3, '');
+  if (process.platform !== 'win32') chmodSync(python3, 0o755);
+  assert.equal(findPython(env, 'win32'), python3);
+  rmSync(python3);
+  assert.equal(findPython(env, 'win32'), python);
+});
+
+test('findExecutable skips a WindowsApps alias even when the file exists', t => {
+  const dir = scratch(t);
+  const aliasDir = join(dir, 'Microsoft', 'WindowsApps');
+  mkdirSync(aliasDir, { recursive: true });
+  const name = process.platform === 'win32' ? 'pdd-probe-tool.EXE' : 'pdd-probe-tool';
+  writeFileSync(join(aliasDir, name), '');
+  if (process.platform !== 'win32') chmodSync(join(aliasDir, name), 0o755);
+  assert.equal(findExecutable('pdd-probe-tool', { PATH: aliasDir, PATHEXT: '.EXE' }, 'win32'), null);
 });

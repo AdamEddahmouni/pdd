@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, extname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -37,11 +37,36 @@ export function stringifyJson(value, space) {
   return JSON.stringify(value, (key, item) => typeof item === 'bigint' ? JSON.rawJSON(item.toString()) : item, space);
 }
 
-export function findExecutable(name, env = process.env) {
-  if (typeof name !== 'string' || !name) return null;
-  const candidates = isAbsolute(name) ? [name]
-    : name.includes('/') ? [] : String(env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, name));
-  for (const candidate of candidates) {
+// Windows installs have no `python3` alias by default: the interpreter is
+// `python.exe` (or the `py` launcher). Both are Python 3 unless a legacy
+// Python 2 is installed, which the VM would reject anyway.
+export function findPython(env = process.env, platform = process.platform) {
+  return findExecutable('python3', env, platform)
+    ?? (platform === 'win32' ? findExecutable('python', env, platform) : null);
+}
+
+// App Execution Aliases in WindowsApps are stubs that open the Store (or hang)
+// rather than the named program.
+export function isWindowsStoreAlias(candidate) {
+  return typeof candidate === 'string' && /[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(candidate);
+}
+
+export function executableCandidates(name, env = process.env, platform = process.platform) {
+  if (typeof name !== 'string' || !name) return [];
+  // Windows resolves a bare command through PATHEXT; `accessSync` does not.
+  // Without this, `python3` only matches an extensionless file, and Python
+  // started from such a copy cannot find its own installation.
+  const extensions = platform === 'win32' && !extname(name)
+    ? String(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    : [''];
+  return isAbsolute(name) ? [name]
+    : name.includes('/') ? [] : String(env.PATH ?? '').split(delimiter).filter(isAbsolute)
+      .flatMap(dir => extensions.map(extension => join(dir, name + extension)));
+}
+
+export function findExecutable(name, env = process.env, platform = process.platform) {
+  for (const candidate of executableCandidates(name, env, platform)) {
+    if (platform === 'win32' && isWindowsStoreAlias(candidate)) continue;
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;
@@ -236,7 +261,7 @@ function killGroup(child) {
 
 export function createPddModuleHost(options = {}) {
   const local = { ...DEFAULTS, ...options.limits };
-  const python = options.python === undefined ? findExecutable('python3') : findExecutable(options.python);
+  const python = options.python === undefined ? findPython() : findExecutable(options.python);
   const vmPath = options.vmPath ?? VM_PATH;
   const env = options.env ?? process.env;
   const generator = typeof options.generate === 'function'

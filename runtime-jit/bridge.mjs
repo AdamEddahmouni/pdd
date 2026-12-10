@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
-import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
+import { createPddModuleHost, findExecutable, findPython, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
 import {
   buildHostPorts, compareSemver, findManagedRuntimeClient, installCompiledScenarioOverlay,
@@ -636,7 +636,7 @@ async function runBridgeInner(argv, { env = process.env, stdout = process.stdout
   }
 
   const runtime = await loadRuntimeClient({ env });
-  const python = findExecutable('python3', env);
+  const python = findPython(env);
   if (command === 'status' && !runtime) {
     const cache = openArtifactCache({ stateDir });
     try {
