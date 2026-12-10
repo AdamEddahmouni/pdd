@@ -922,6 +922,123 @@ pub fn classify_repeated(prompt: &[Observation], code: &[Observation]) -> Classi
 }
 
 // ---------------------------------------------------------------------------
+// Campaign orchestration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct CampaignLimits {
+    /// Prompt-side runs per probe (1..=10). Each repeat may cost an AI call.
+    pub repeats: u32,
+    /// Hard cap on prompt-side calls for the whole campaign.
+    pub max_prompt_calls: usize,
+    /// Shrink confirmed mismatches while the mismatch still reproduces.
+    pub minimize: bool,
+}
+
+impl Default for CampaignLimits {
+    fn default() -> Self {
+        Self {
+            repeats: 1,
+            max_prompt_calls: 24,
+            minimize: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CampaignStats {
+    pub prompt_calls: usize,
+    pub code_calls: usize,
+    pub minimized: usize,
+}
+
+/// Run probes on both sides, classify with repeats, and minimize confirmed
+/// mismatches. The executors are injected: a real interpreter, a JIT artifact,
+/// or a fake in tests. Budgets are enforced before every prompt-side call.
+pub fn run_campaign(
+    probes: &[Probe],
+    limits: &ProbeLimits,
+    campaign: &CampaignLimits,
+    mut prompt: impl FnMut(&Probe) -> Observation,
+    mut code: impl FnMut(&Probe) -> Observation,
+) -> (Vec<ProbeResult>, CampaignStats) {
+    let repeats = campaign.repeats.clamp(1, 10);
+    let mut stats = CampaignStats::default();
+    let mut prompt_calls = 0usize;
+    let mut results = Vec::new();
+
+    for probe in probes {
+        let code_obs = code(probe);
+        stats.code_calls += 1;
+
+        let mut prompt_obs = Vec::new();
+        for _ in 0..repeats {
+            if prompt_calls >= campaign.max_prompt_calls {
+                prompt_obs.push(Observation::unavailable("prompt call budget exhausted"));
+                break;
+            }
+            prompt_calls += 1;
+            stats.prompt_calls += 1;
+            let observation = prompt(probe);
+            let stop = matches!(
+                observation.state,
+                ObservationState::Unavailable
+                    | ObservationState::TimedOut
+                    | ObservationState::InvalidInput
+            );
+            prompt_obs.push(observation);
+            if stop {
+                break;
+            }
+        }
+
+        let classification = classify_repeated(&prompt_obs, std::slice::from_ref(&code_obs));
+        let mut minimization = None;
+        if campaign.minimize && matches!(classification, Classification::Mismatch { .. }) {
+            let original = probe.clone();
+            let (minimized, trace) = minimize_input(
+                &probe.input,
+                |candidate| {
+                    if prompt_calls >= campaign.max_prompt_calls {
+                        return false;
+                    }
+                    let candidate_probe = Probe {
+                        input: candidate.clone(),
+                        ..original.clone()
+                    };
+                    prompt_calls += 1;
+                    stats.prompt_calls += 1;
+                    let p = prompt(&candidate_probe);
+                    stats.code_calls += 1;
+                    let c = code(&candidate_probe);
+                    matches!(
+                        classify_repeated(&[p], std::slice::from_ref(&c)),
+                        Classification::Mismatch { .. }
+                    )
+                },
+                limits.max_minimize_evals,
+            );
+            if trace.reduced {
+                stats.minimized += 1;
+            }
+            minimization = Some(trace);
+        }
+
+        results.push(ProbeResult {
+            id: probe.id.clone(),
+            base_step: probe.base_step.clone(),
+            origin: probe.origin.clone(),
+            input: probe.input.clone(),
+            classification,
+            prompt: prompt_obs.last().cloned(),
+            code: Some(code_obs),
+            minimization,
+        });
+    }
+    (results, stats)
+}
+
+// ---------------------------------------------------------------------------
 // Counterexample minimization
 // ---------------------------------------------------------------------------
 
@@ -1640,5 +1757,141 @@ mod tests {
         assert!(text.contains("\"mismatch\":1"));
         assert!(text.contains("\"agree\":1"));
         assert!(text.contains("\"seed\":\"5\""));
+    }
+
+    fn text(value: &str) -> ExactValue {
+        ExactValue::String(value.to_string())
+    }
+
+    fn probe_with(input: ExactValue, id: &str) -> Probe {
+        Probe {
+            id: id.to_string(),
+            base_step: "s".to_string(),
+            input,
+            origin: ProbeOrigin::Boundary {
+                path: "/argv".to_string(),
+                label: "test".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn campaign_finds_classifies_and_minimizes_a_mismatch() {
+        let probes = vec![
+            probe_with(ExactValue::Array(vec![text("5"), text("C")]), "p1"),
+            probe_with(
+                ExactValue::Array(vec![text(".5"), text("C"), text("F")]),
+                "p2",
+            ),
+        ];
+        let contains_dot_five = |v: &ExactValue| stringify_exact_json(v).contains("\".5\"");
+        let prompt = |_: &Probe| Observation::ran(0, "32.9", "");
+        let code = |p: &Probe| {
+            if contains_dot_five(&p.input) {
+                Observation::ran(2, "not a number", "")
+            } else {
+                Observation::ran(0, "32.9", "")
+            }
+        };
+        let (results, stats) = run_campaign(
+            &probes,
+            &ProbeLimits::default(),
+            &CampaignLimits::default(),
+            prompt,
+            code,
+        );
+        assert_eq!(results.len(), 2);
+        assert!(matches!(results[0].classification, Classification::Agree));
+        assert!(matches!(
+            results[1].classification,
+            Classification::Mismatch { .. }
+        ));
+        let trace = results[1]
+            .minimization
+            .as_ref()
+            .expect("minimization trace");
+        assert!(trace.reduced);
+        assert_eq!(
+            stringify_exact_json(&trace.minimized),
+            stringify_exact_json(&ExactValue::Array(vec![text(".5")]))
+        );
+        assert_eq!(stats.minimized, 1);
+        assert!(stats.prompt_calls >= 2 && stats.code_calls >= 2);
+    }
+
+    #[test]
+    fn campaign_budget_marks_later_probes_unavailable() {
+        let probes: Vec<Probe> = (0..3)
+            .map(|i| probe_with(ExactValue::Array(vec![text("x")]), &format!("p{i}")))
+            .collect();
+        let (results, stats) = run_campaign(
+            &probes,
+            &ProbeLimits::default(),
+            &CampaignLimits {
+                repeats: 1,
+                max_prompt_calls: 1,
+                minimize: false,
+            },
+            |_| Observation::ran(0, "x", ""),
+            |_| Observation::ran(0, "x", ""),
+        );
+        assert_eq!(stats.prompt_calls, 1);
+        assert!(matches!(results[0].classification, Classification::Agree));
+        for result in &results[1..] {
+            assert!(matches!(
+                result.classification,
+                Classification::PromptUnavailable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn campaign_repeats_expose_intermittence() {
+        let probes = vec![probe_with(ExactValue::Array(vec![text("x")]), "p1")];
+        let mut n = 0;
+        let prompt = |_: &Probe| {
+            n += 1;
+            if n % 2 == 1 {
+                Observation::ran(0, "ok", "")
+            } else {
+                Observation::ran(1, "bad", "")
+            }
+        };
+        let (results, _) = run_campaign(
+            &probes,
+            &ProbeLimits::default(),
+            &CampaignLimits {
+                repeats: 2,
+                max_prompt_calls: 10,
+                minimize: false,
+            },
+            prompt,
+            |_| Observation::ran(0, "ok", ""),
+        );
+        match &results[0].classification {
+            Classification::Intermittent { side, runs, passes } => {
+                assert_eq!(*side, Side::Prompt);
+                assert_eq!(*runs, 2);
+                assert_eq!(*passes, 1);
+            }
+            other => panic!("expected intermittent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn campaign_does_not_repeat_an_unavailable_prompt() {
+        let probes = vec![probe_with(ExactValue::Array(vec![text("x")]), "p1")];
+        let (_, stats) = run_campaign(
+            &probes,
+            &ProbeLimits::default(),
+            &CampaignLimits {
+                repeats: 3,
+                max_prompt_calls: 10,
+                minimize: false,
+            },
+            |_| Observation::unavailable("runtime-client is not installed"),
+            |_| Observation::ran(0, "x", ""),
+        );
+        assert_eq!(stats.prompt_calls, 1);
     }
 }

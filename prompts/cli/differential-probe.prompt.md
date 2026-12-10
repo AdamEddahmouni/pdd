@@ -35,6 +35,10 @@ pub struct MinimizeTrace { pub evaluations: usize, pub original: ExactValue, pub
 pub fn minimize_input(start: &ExactValue, reproduces: impl FnMut(&ExactValue) -> bool, max_evals: usize) -> (ExactValue, MinimizeTrace)
 
 pub struct ProbeResult { pub id: String, pub base_step: String, pub origin: ProbeOrigin, pub input: ExactValue, pub classification: Classification, pub prompt: Option<Observation>, pub code: Option<Observation>, pub minimization: Option<MinimizeTrace> }
+
+pub struct CampaignLimits { pub repeats: u32, pub max_prompt_calls: usize, pub minimize: bool }
+pub struct CampaignStats { pub prompt_calls: usize, pub code_calls: usize, pub minimized: usize }
+pub fn run_campaign(probes: &[Probe], limits: &ProbeLimits, campaign: &CampaignLimits, prompt: impl FnMut(&Probe) -> Observation, code: impl FnMut(&Probe) -> Observation) -> (Vec<ProbeResult>, CampaignStats)
 pub struct ProbeCounts { pub generated: usize, pub compared: usize, pub agree: usize, pub agree_formatting: usize, pub mismatch: usize, pub intermittent: usize, pub prompt_unavailable: usize, pub code_unavailable: usize, pub timed_out: usize, pub invalid: usize, pub unknown: usize }
 pub struct ProbeReceipt { pub schema_version: String, pub generator: String, pub seed: u64, pub limits: ProbeLimits, pub commit: Option<String>, pub dirty: Option<bool>, pub prompt_side: String, pub code_side: String, pub results: Vec<ProbeResult> }
 impl ProbeReceipt { pub fn new(seed: u64, limits: ProbeLimits, prompt_side: &str, code_side: &str) -> Self; pub fn counts(&self) -> ProbeCounts }
@@ -46,6 +50,7 @@ pub fn receipt_json(receipt: &ProbeReceipt) -> ExactValue
 - `classify` returns `Agree` only when both observations ran and every compared field is equal; `AgreeFormatting` only when they differ solely by line endings or a trailing newline. When a side did not run, its `detail` becomes the reason. A timed-out side is `TimedOut` even if the other side finished; an invalid-input side is `Invalid` before any cross-side verdict.
 - `classify_repeated` first looks for self-disagreement within each side's observations by comparing each observation's `signature`. If a side's signatures differ, the result is `Intermittent` naming that side with `runs` (observation count) and `passes` (observations that ran and exited `0`). Otherwise it classifies the last observation of each side.
 - `minimize_input` tries candidates in this order: drop each array element from the end; shorten each string to half; replace each number with zero; remove each object key from the end. It keeps the first candidate that still reproduces and repeats until none does or the budget is spent.
+- `run_campaign` clamps `repeats` to 1..=10, and checks `max_prompt_calls` before every prompt-side call (an exhausted budget yields an `unavailable` observation rather than a call). Prompt repeats stop early after an `unavailable`, `timed-out`, or `invalid-input` observation. Only a `Mismatch` is minimized, and minimization's own prompt calls come from the same budget. The result records the original probe input and the last observation of each side; `CampaignStats` counts every prompt and code call actually made and every mismatch that shrank.
 - `receipt_json` emits `{"schema_version":"pdd.probe.v1",...}` with exact inputs and observations, and `counts` recomputed from `results`.
 
 ## Dependencies
