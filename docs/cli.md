@@ -178,6 +178,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 | `pdd jit status [--json]` | Show the Client JIT thermometer for this repository: percent of prompt operations compiled, cached artifacts, invalidated artifacts and AI calls saved. Needs Node.js 22+. |
 | `pdd jit compile [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]` | Compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
 | `pdd jit invalidate [PROMPT] [--all] [--json]` | Drop the cached Client JIT artifacts of one PROMPT, or of every prompt with --all (name exactly one). Needs Node.js 22+. |
+| `pdd adopt <MODULE> --prompt <PROMPT.md> [--vectors PATH] [--json] [--force] [--dry-run]` | Onboard one existing module: check its candidate prompt, dependency contracts and test vectors, compile through Client JIT, run the vectors offline and record a content-addressed verification receipt that is invalidated field by field. --force re-runs; --dry-run only reports identity and planned work. Needs Node.js 22+ and a Client JIT-capable project. |
 | `pdd completion bash\|zsh` | Print local shell completion. |
 | `pdd` | Show local commands. |
 | `pdd --help` | Show local commands. |

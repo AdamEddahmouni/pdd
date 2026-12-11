@@ -1,6 +1,7 @@
 //! Top-level CLI dispatcher wiring argument parsing, direct-target resolution,
 //! PATH diagnostics, all subcommands across M1–M6, and post-command skill sync / release notice.
 
+mod adopt;
 mod ai_lint;
 mod authoring;
 mod autopilot;
@@ -17,6 +18,7 @@ use crate::dispatch::authoring::{
     dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test, dispatch_try,
     dispatch_vector_export,
 };
+use crate::dispatch::adopt::dispatch_adopt;
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_jobs,
@@ -484,6 +486,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             dispatch_test(&plain, opts)
         }),
         "jit" => dispatch_jit(&plan, opts),
+        "adopt" => dispatch_adopt(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => dispatch_mcp(opts),
