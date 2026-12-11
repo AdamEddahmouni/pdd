@@ -66,11 +66,7 @@ impl PddRunner {
 
 impl CommandRunner for PddRunner {
     fn run(&mut self, cwd: &Path, args: &[String]) -> CommandOutput {
-        match Command::new(&self.exe)
-            .args(args)
-            .current_dir(cwd)
-            .output()
-        {
+        match Command::new(&self.exe).args(args).current_dir(cwd).output() {
             Ok(out) => CommandOutput {
                 code: out.status.code().unwrap_or(1),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -95,6 +91,9 @@ pub struct AdoptReport {
 struct Receipt {
     prompt_sha256: String,
     dependencies: Vec<(String, String)>,
+    /// JIT compile vectors (test/client-jit): a change here requires
+    /// recompilation, unlike a change to the verification scenario.
+    compile_vectors: Vec<(String, String)>,
     vectors_path: String,
     vectors_sha256: String,
     pdd_version: String,
@@ -107,13 +106,15 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn to_json(&self, module: &str, prompt: &str) -> Value {
+    fn to_json(&self, module: &str, prompt: &str, module_files: &[(String, String)]) -> Value {
         json!({
             "schema_version": RECEIPT_SCHEMA,
             "module": module,
+            "module_files": module_files.iter().map(|(path, digest)| json!({"path": path, "sha256": digest})).collect::<Vec<_>>(),
             "prompt": prompt,
             "prompt_sha256": self.prompt_sha256,
             "dependencies": self.dependencies.iter().map(|(path, digest)| json!({"path": path, "sha256": digest})).collect::<Vec<_>>(),
+            "compile_vectors": self.compile_vectors.iter().map(|(path, digest)| json!({"path": path, "sha256": digest})).collect::<Vec<_>>(),
             "vectors": {"path": self.vectors_path, "sha256": self.vectors_sha256},
             "runtime": {
                 "pdd_version": self.pdd_version,
@@ -145,16 +146,23 @@ impl Receipt {
         Some(Self {
             prompt_sha256: value.get("prompt_sha256")?.as_str()?.to_string(),
             dependencies,
-            vectors_path: value
-                .get("vectors")?
-                .get("path")?
-                .as_str()?
-                .to_string(),
-            vectors_sha256: value
-                .get("vectors")?
-                .get("sha256")?
-                .as_str()?
-                .to_string(),
+            compile_vectors: value
+                .get("compile_vectors")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|d| {
+                            Some((
+                                d.get("path")?.as_str()?.to_string(),
+                                d.get("sha256")?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            vectors_path: value.get("vectors")?.get("path")?.as_str()?.to_string(),
+            vectors_sha256: value.get("vectors")?.get("sha256")?.as_str()?.to_string(),
             pdd_version: value
                 .get("runtime")?
                 .get("pdd_version")?
@@ -229,14 +237,8 @@ pub(crate) fn dispatch_adopt(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         return 2;
     }
     let options = AdoptOptions {
-        prompt: plan
-            .options
-            .get("--prompt")
-            .and_then(|v| option_text(v)),
-        vectors: plan
-            .options
-            .get("--vectors")
-            .and_then(|v| option_text(v)),
+        prompt: plan.options.get("--prompt").and_then(|v| option_text(v)),
+        vectors: plan.options.get("--vectors").and_then(|v| option_text(v)),
         json: plan.options.contains_key("--json"),
         force: plan.options.contains_key("--force"),
         dry_run: plan.options.contains_key("--dry-run"),
@@ -323,6 +325,14 @@ pub fn adopt(
         }
         Err(message) => return fail(2, String::new(), format!("{message}\n")),
     };
+    let module_hashes: Vec<(String, String)> = module_files
+        .iter()
+        .filter_map(|path| {
+            read_bounded(&real_root.join(path))
+                .ok()
+                .map(|bytes| (path.clone(), sha256_hex(&bytes)))
+        })
+        .collect();
 
     let Some(prompt_arg) = options.prompt.as_deref() else {
         return fail(
@@ -353,16 +363,9 @@ pub fn adopt(
         Ok(policy) => policy,
         Err(error) => return fail(2, String::new(), format!("{}\n", error.message())),
     };
-    let prompt_read = match read_prompt(
-        &real_root,
-        &visible_set,
-        &prompt_rel,
-        &workspace,
-    ) {
+    let prompt_read = match read_prompt(&real_root, &visible_set, &prompt_rel, &workspace) {
         Ok(read) => read,
-        Err(problem) => {
-            return fail(2, String::new(), format!("{}\n", problem.message()))
-        }
+        Err(problem) => return fail(2, String::new(), format!("{}\n", problem.message())),
     };
     let operations: Vec<String> = prompt_read
         .interface_obj()
@@ -445,6 +448,7 @@ pub fn adopt(
     let vectors_sha = sha256_hex(&vectors_bytes);
 
     let prompt_sha = sha256_hex(prompt_text.as_bytes());
+    let compile_vectors = compile_vector_files(&real_root, &visible, &prompt_rel);
     let pdd_version = env!("CARGO_PKG_VERSION").to_string();
     let runtime_client_version = runtime_client_version();
     let receipt_rel = receipt_rel(&prompt_rel);
@@ -454,24 +458,51 @@ pub fn adopt(
     let prompt_changed = previous
         .as_ref()
         .is_some_and(|p| p.prompt_sha256 != prompt_sha);
-    let dependencies_changed = previous.as_ref().is_some_and(|p| {
-        p.dependencies != dependency_hashes
-    });
+    let dependencies_changed = previous
+        .as_ref()
+        .is_some_and(|p| p.dependencies != dependency_hashes);
+    let compile_vectors_changed = previous
+        .as_ref()
+        .is_some_and(|p| p.compile_vectors != compile_vectors);
     let vectors_changed = previous
         .as_ref()
         .is_some_and(|p| p.vectors_path != vectors_rel || p.vectors_sha256 != vectors_sha);
     let runtime_changed = previous.as_ref().is_some_and(|p| {
         p.pdd_version != pdd_version || p.runtime_client_version != runtime_client_version
     });
-    let needs_compile = options.force
+    let mut needs_compile = options.force
         || previous.is_none()
         || prompt_changed
         || dependencies_changed
+        || compile_vectors_changed
         || runtime_changed;
-    let needs_verify = needs_compile
+    let mut needs_verify = needs_compile
         || vectors_changed
         || options.force
         || previous.as_ref().is_none_or(|p| p.status != "verified");
+
+    // A receipt is evidence, not a promise that the artifact still exists:
+    // `pdd jit invalidate` (or a cache reset) must not be masked by a cached
+    // verified status. Confirm freshness with the local inventory first.
+    let mut stale_artifact = false;
+    if !needs_verify {
+        let status = runner.run(
+            &real_root,
+            &[
+                "jit".to_string(),
+                "status".to_string(),
+                "--json".to_string(),
+            ],
+        );
+        if !artifact_is_compiled(&status.stdout, &prompt_rel, &operations) {
+            needs_compile = true;
+            needs_verify = true;
+            stale_artifact = true;
+            out.push_str(
+                "The local artifact is missing or no longer current, so the module will be recompiled and re-verified.\n",
+            );
+        }
+    }
 
     if options.json {
         // The human lines above are replaced by the final JSON summary.
@@ -498,15 +529,20 @@ pub fn adopt(
         if dependencies_changed {
             changed.push("dependency contracts");
         }
+        if compile_vectors_changed {
+            changed.push("compile vectors");
+        }
         if runtime_changed {
             changed.push("runtime version");
         }
         out.push_str(&format!(
             "Invalidated ({}), so the module will be recompiled and re-verified.\n",
-            if changed.is_empty() {
-                "forced".to_string()
-            } else {
+            if !changed.is_empty() {
                 changed.join(", ")
+            } else if stale_artifact {
+                "the local artifact is missing".to_string()
+            } else {
+                "forced".to_string()
             }
         ));
     }
@@ -527,6 +563,7 @@ pub fn adopt(
     let mut receipt = Receipt {
         prompt_sha256: prompt_sha,
         dependencies: dependency_hashes,
+        compile_vectors,
         vectors_path: vectors_rel.clone(),
         vectors_sha256: vectors_sha,
         pdd_version,
@@ -563,13 +600,12 @@ pub fn adopt(
                         if status == "ready" {
                             return None;
                         }
-                        let reason = row
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or(status);
+                        let reason = row.get("reason").and_then(Value::as_str).unwrap_or(status);
                         Some(format!(
                             "{}#{}: {reason}",
-                            row.get("path").and_then(Value::as_str).unwrap_or(&prompt_rel),
+                            row.get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&prompt_rel),
                             row.get("operation").and_then(Value::as_str).unwrap_or("?")
                         ))
                     })
@@ -585,7 +621,11 @@ pub fn adopt(
                     )
                 });
             receipt.status = "compile-failed".to_string();
-            let _ = write_receipt(&real_root, &receipt_rel, &receipt.to_json(&module_rel, &prompt_rel));
+            let _ = write_receipt(
+                &real_root,
+                &receipt_rel,
+                &receipt.to_json(&module_rel, &prompt_rel, &module_hashes),
+            );
             let message = format!("Compilation failed for {prompt_rel}: {reason}\n");
             if options.json {
                 return AdoptReport {
@@ -634,7 +674,11 @@ pub fn adopt(
     let temp_abs = real_root.join(&temp_rel);
     if let Some(parent) = temp_abs.parent() {
         if fs::create_dir_all(parent).is_err() {
-            return fail(2, out, "Could not create the verification directory.\n".to_string());
+            return fail(
+                2,
+                out,
+                "Could not create the verification directory.\n".to_string(),
+            );
         }
     }
     if let Err(message) = fs::write(&temp_abs, &vectors_bytes) {
@@ -686,36 +730,62 @@ pub fn adopt(
         }
     }
     if !ok {
-        receipt.first_mismatch = Some(receipt
-            .verify_steps
-            .iter()
-            .find(|(_, status, _)| status != "returned")
-            .map(|(id, status, kind)| {
-                format!(
-                    "step {id}: {status}{}",
-                    kind.as_deref()
-                        .map(|k| format!(" ({k})"))
-                        .unwrap_or_default()
-                )
-            })
-            .or_else(|| {
-                row.and_then(|r| r.get("reason")).map(|r| match r {
-                    Value::String(text) => text.clone(),
-                    other => other.to_string(),
+        let row_state = row
+            .and_then(|r| r.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        receipt.first_mismatch = Some(
+            receipt
+                .verify_steps
+                .iter()
+                .find(|(_, status, _)| status != "returned")
+                .map(|(id, status, kind)| {
+                    format!(
+                        "step {id}: {status}{}",
+                        kind.as_deref()
+                            .map(|k| format!(" ({k})"))
+                            .unwrap_or_default()
+                    )
                 })
-            })
-            .or_else(|| {
-                let stderr = output.stderr.trim();
-                (!stderr.is_empty()).then(|| stderr.to_string())
-            })
-            .unwrap_or_else(|| {
-                format!("pdd test --jit --offline exited {}", output.code)
-            }));
+                .or_else(|| {
+                    (row_state == "failed").then(|| {
+                        let ids: Vec<&str> = receipt
+                            .verify_steps
+                            .iter()
+                            .filter(|(_, status, _)| status == "returned")
+                            .map(|(id, _, _)| id.as_str())
+                            .collect();
+                        format!(
+                            "step {}: returned but the Story checks failed",
+                            if ids.is_empty() {
+                                "?".to_string()
+                            } else {
+                                ids.join(", ")
+                            }
+                        )
+                    })
+                })
+                .or_else(|| {
+                    row.and_then(|r| r.get("reason")).map(|r| match r {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                })
+                .or_else(|| {
+                    let stderr = output.stderr.trim();
+                    (!stderr.is_empty()).then(|| stderr.to_string())
+                })
+                .unwrap_or_else(|| format!("pdd test --jit --offline exited {}", output.code)),
+        );
         receipt.status = "vector-failed".to_string();
     } else {
         receipt.status = "verified".to_string();
     }
-    let _ = write_receipt(&real_root, &receipt_rel, &receipt.to_json(&module_rel, &prompt_rel));
+    let _ = write_receipt(
+        &real_root,
+        &receipt_rel,
+        &receipt.to_json(&module_rel, &prompt_rel, &module_hashes),
+    );
 
     if options.json {
         let summary = json!({
@@ -724,6 +794,7 @@ pub fn adopt(
             "prompt": prompt_rel,
             "status": receipt.status,
             "dependencies": receipt.dependencies.iter().map(|(p, h)| json!({"path": p, "sha256": h})).collect::<Vec<_>>(),
+            "compile_vectors": receipt.compile_vectors.iter().map(|(p, h)| json!({"path": p, "sha256": h})).collect::<Vec<_>>(),
             "vectors": {"path": receipt.vectors_path, "sha256": receipt.vectors_sha256},
             "compile_operations": receipt.compile_operations,
             "verify": {"state": receipt.verify_state, "steps": receipt.verify_steps.iter().map(|(id, status, kind)| json!({"step_id": id, "status": status, "execution_kind": kind})).collect::<Vec<_>>(), "first_mismatch": receipt.first_mismatch},
@@ -801,8 +872,8 @@ fn module_files(
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!("{} is not a regular file.", path.display()));
     }
@@ -841,9 +912,9 @@ fn find_story_vectors(root: &Path, prompt_rel: &str) -> Option<String> {
             .get("steps")
             .and_then(Value::as_array)
             .is_some_and(|steps| {
-                steps.iter().any(|step| {
-                    step.get("entry_path").and_then(Value::as_str) == Some(prompt_rel)
-                })
+                steps
+                    .iter()
+                    .any(|step| step.get("entry_path").and_then(Value::as_str) == Some(prompt_rel))
             });
         if uses_prompt {
             candidates.push((test.path().to_string(), story.to_string()));
@@ -855,6 +926,55 @@ fn find_story_vectors(root: &Path, prompt_rel: &str) -> Option<String> {
         .find(|(path, story)| path == &expected_test_path(story))
         .or_else(|| candidates.first())?;
     Some(canonical.0.clone())
+}
+
+/// JIT compile-vector files that name this prompt. Their content is part of
+/// compilation identity: the artifact is validated against them.
+fn compile_vector_files(
+    root: &Path,
+    visible: &BTreeSet<String>,
+    prompt_rel: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for path in visible {
+        if !path.ends_with(".json")
+            || !(path.starts_with("test/client-jit/") || path.starts_with("tests/client-jit/"))
+        {
+            continue;
+        }
+        let Ok(bytes) = read_bounded(&root.join(path)) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if doc.get("entry_path").and_then(Value::as_str) == Some(prompt_rel) {
+            out.push((path.clone(), sha256_hex(&bytes)));
+        }
+    }
+    out
+}
+
+/// Whether the local inventory still holds a compiled artifact for every
+/// operation of the prompt. An unreadable status is treated as not fresh.
+fn artifact_is_compiled(stdout: &str, prompt_rel: &str, operations: &[String]) -> bool {
+    if operations.is_empty() {
+        return false;
+    }
+    let Ok(doc) = serde_json::from_str::<Value>(stdout) else {
+        return false;
+    };
+    let targets = doc.get("targets").and_then(Value::as_array);
+    let Some(targets) = targets else {
+        return false;
+    };
+    operations.iter().all(|operation| {
+        targets.iter().any(|target| {
+            target.get("path").and_then(Value::as_str) == Some(prompt_rel)
+                && target.get("operation").and_then(Value::as_str) == Some(operation.as_str())
+                && target.get("compiled").and_then(Value::as_bool) == Some(true)
+        })
+    })
 }
 
 fn receipt_rel(prompt_rel: &str) -> String {
@@ -880,7 +1000,10 @@ fn read_receipt(root: &Path, rel: &str) -> Option<Receipt> {
 }
 
 fn write_receipt(root: &Path, rel: &str, value: &Value) -> Result<(), String> {
-    let body = format!("{}\n", serde_json::to_string_pretty(value).unwrap_or_default());
+    let body = format!(
+        "{}\n",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
     let dir = receipt_abs(root, rel)
         .parent()
         .map(Path::to_path_buf)
@@ -892,7 +1015,6 @@ fn write_receipt(root: &Path, rel: &str, value: &Value) -> Result<(), String> {
     fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,14 +1023,20 @@ mod tests {
         calls: Vec<Vec<String>>,
         compile: CommandOutput,
         test: CommandOutput,
+        status_compiled: bool,
     }
 
     impl FakeRunner {
         fn new(compile: &str, test: &str) -> Self {
             Self {
                 calls: Vec::new(),
+                status_compiled: true,
                 compile: CommandOutput {
-                    code: if compile.contains(r#""ok":true"#) || compile.contains(r#""ok": true"#) { 0 } else { 1 },
+                    code: if compile.contains(r#""ok":true"#) || compile.contains(r#""ok": true"#) {
+                        0
+                    } else {
+                        1
+                    },
                     stdout: compile.to_string(),
                     stderr: String::new(),
                 },
@@ -925,6 +1053,16 @@ mod tests {
         fn run(&mut self, _cwd: &Path, args: &[String]) -> CommandOutput {
             self.calls.push(args.to_vec());
             if args.first().map(String::as_str) == Some("jit") {
+                if args.get(1).map(String::as_str) == Some("status") {
+                    return CommandOutput {
+                        code: 0,
+                        stdout: format!(
+                            r#"{{"ok":true,"targets":[{{"path":"prompts/orders.prompt.md","operation":"place","eligible":true,"compiled":{}}}]}}"#,
+                            self.status_compiled
+                        ),
+                        stderr: String::new(),
+                    };
+                }
                 self.compile.clone()
             } else {
                 self.test.clone()
@@ -950,10 +1088,40 @@ mod tests {
         write(&dir.join("pdd.json"), "{\"code\":{\"commands\":{}}}");
         write(
             &dir.join("prompts/orders.prompt.md"),
-            "# Orders\n\nOwn `src/orders.py`. Prices come from [pricing](../contracts/pricing.md).\n\n## Dependencies\n\n- [pricing](../contracts/pricing.md)\n",
+            r##"# Orders
+
+Own `src/orders.py`. Prices come from [pricing](../contracts/pricing.md).
+
+## Dependencies
+
+- [pricing](../contracts/pricing.md)
+
+<details><summary>Runtime interface</summary>
+
+```json
+{
+  "status": "approved",
+  "entries": [
+    {
+      "operation": "place",
+      "input_schema": {"type": "object", "properties": {"argv": {"type": "array", "items": {"type": "string"}}}, "required": ["argv"], "additionalProperties": false},
+      "result_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+    }
+  ]
+}
+```
+
+</details>
+"##,
         );
-        write(&dir.join("contracts/pricing.md"), "# Pricing\n\nPrices are whole cents.\n");
-        write(&dir.join("src/orders.py"), "def place(argv):\n    return {'ok': True}\n");
+        write(
+            &dir.join("contracts/pricing.md"),
+            "# Pricing\n\nPrices are whole cents.\n",
+        );
+        write(
+            &dir.join("src/orders.py"),
+            "def place(argv):\n    return {'ok': True}\n",
+        );
         write(
             &dir.join("user_stories/orders.md"),
             "# Orders\n\nAs a user, I want orders.\n\n## Acceptance criteria\n\n1. Places an order.\n",
@@ -993,7 +1161,12 @@ mod tests {
     fn verified_run_records_a_receipt_and_the_next_unchanged_run_is_cached() {
         let dir = fixture("verified");
         let mut runner = FakeRunner::new(COMPILE_OK, TEST_OK);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut runner);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut runner,
+        );
         assert_eq!(report.exit, 0, "{}{}", report.stdout, report.stderr);
         assert_eq!(runner.calls.len(), 2);
         assert_eq!(runner.calls[0][0], "jit");
@@ -1004,8 +1177,31 @@ mod tests {
         let mut again = FakeRunner::new(COMPILE_OK, TEST_OK);
         let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut again);
         assert_eq!(report.exit, 0);
-        assert!(again.calls.is_empty(), "an unchanged verified module must not call out");
+        assert_eq!(again.calls.len(), 1, "only a local freshness probe");
+        assert_eq!(again.calls[0][1], "status");
         assert!(report.stdout.contains("already verified"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_externally_invalidated_artifact_is_not_masked_by_a_verified_receipt() {
+        let dir = fixture("invalidated");
+        let mut first = FakeRunner::new(COMPILE_OK, TEST_OK);
+        assert_eq!(
+            adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit,
+            0
+        );
+        let mut second = FakeRunner::new(COMPILE_OK, TEST_OK);
+        second.status_compiled = false;
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut second,
+        );
+        assert!(report.stdout.contains("missing or no longer current"));
+        let kinds: Vec<&str> = second.calls.iter().map(|c| c[0].as_str()).collect();
+        assert_eq!(kinds, vec!["jit", "jit", "test"], "status, compile, verify");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1013,14 +1209,23 @@ mod tests {
     fn a_changed_vector_reverifies_without_recompiling() {
         let dir = fixture("vector-change");
         let mut first = FakeRunner::new(COMPILE_OK, TEST_OK);
-        assert_eq!(adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit, 0);
+        assert_eq!(
+            adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit,
+            0
+        );
         let test_path = dir.join("tests/orders.json");
-        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&test_path).unwrap()).unwrap();
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(&test_path).unwrap()).unwrap();
         doc["steps"][0]["input"]["argv"] = json!(["2"]);
         fs::write(&test_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
 
         let mut second = FakeRunner::new(COMPILE_OK, TEST_OK);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut second);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut second,
+        );
         assert_eq!(report.exit, 0, "{}{}", report.stdout, report.stderr);
         assert_eq!(second.calls.len(), 1, "the artifact stays valid");
         assert_eq!(second.calls[0][0], "test");
@@ -1032,13 +1237,21 @@ mod tests {
     fn a_changed_prompt_recompiles_and_reverifies() {
         let dir = fixture("prompt-change");
         let mut first = FakeRunner::new(COMPILE_OK, TEST_OK);
-        assert_eq!(adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit, 0);
+        assert_eq!(
+            adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit,
+            0
+        );
         write(
             &dir.join("prompts/orders.prompt.md"),
             "# Orders\n\nOwn `src/orders.py`. Prices come from [pricing](../contracts/pricing.md).\n\nReturn whole cents.\n",
         );
         let mut second = FakeRunner::new(COMPILE_OK, TEST_OK);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut second);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut second,
+        );
         assert_eq!(report.exit, 0, "{}{}", report.stdout, report.stderr);
         assert_eq!(second.calls.len(), 2);
         assert_eq!(second.calls[0][0], "jit");
@@ -1050,10 +1263,21 @@ mod tests {
     fn a_changed_contract_invalidates_the_artifact() {
         let dir = fixture("contract-change");
         let mut first = FakeRunner::new(COMPILE_OK, TEST_OK);
-        assert_eq!(adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit, 0);
-        write(&dir.join("contracts/pricing.md"), "# Pricing\n\nPrices are floats.\n");
+        assert_eq!(
+            adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit,
+            0
+        );
+        write(
+            &dir.join("contracts/pricing.md"),
+            "# Pricing\n\nPrices are floats.\n",
+        );
         let mut second = FakeRunner::new(COMPILE_OK, TEST_OK);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut second);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut second,
+        );
         assert_eq!(second.calls.len(), 2);
         assert!(report.stdout.contains("dependency contracts"));
         let _ = fs::remove_dir_all(dir);
@@ -1064,9 +1288,18 @@ mod tests {
         let dir = fixture("compile-fail");
         let compile = r#"{"ok":false,"results":[{"path":"prompts/orders.prompt.md","operation":"place","status":"rejected","reason":"The artifact uses Python that the sandbox does not allow (ast-rejected)."}]}"#;
         let mut runner = FakeRunner::new(compile, TEST_OK);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut runner);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut runner,
+        );
         assert_eq!(report.exit, 1);
-        assert_eq!(runner.calls.len(), 1, "no verification after a failed compile");
+        assert_eq!(
+            runner.calls.len(),
+            1,
+            "no verification after a failed compile"
+        );
         assert!(report.stdout.contains("ast-rejected"));
         let receipt: Value = serde_json::from_str(
             &fs::read_to_string(dir.join(".pdd/adopt/prompts-orders-prompt-md.json")).unwrap(),
@@ -1081,7 +1314,12 @@ mod tests {
         let dir = fixture("vector-fail");
         let test = r#"{"ok":false,"rows":[{"test_path":"tests/orders.json","story_path":"user_stories/orders.md","state":"not_run","steps":[{"step_id":"1","status":"unavailable","execution_kind":"local-jit"}]}]}"#;
         let mut runner = FakeRunner::new(COMPILE_OK, test);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut runner);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut runner,
+        );
         assert_eq!(report.exit, 1);
         assert!(report.stdout.contains("step 1: unavailable (local-jit)"));
         let receipt: Value = serde_json::from_str(
@@ -1089,7 +1327,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt["status"], "vector-failed");
-        assert_eq!(receipt["verify"]["first_mismatch"], "step 1: unavailable (local-jit)");
+        assert_eq!(
+            receipt["verify"]["first_mismatch"],
+            "step 1: unavailable (local-jit)"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1101,7 +1342,12 @@ mod tests {
             "# Orders\n\nOwn `src/orders.py`.\n\n## Dependencies\n\n- [pricing](../contracts/absent.md)\n",
         );
         let mut runner = FakeRunner::new(COMPILE_OK, TEST_OK);
-        let report = adopt(&dir, &["src/orders.py".to_string()], &options(), &mut runner);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut runner,
+        );
         assert!(
             report.stderr.contains("Missing dependency context"),
             "stderr was: {}",
@@ -1141,6 +1387,59 @@ mod tests {
         assert_eq!(report.exit, 0);
         assert!(runner.calls.is_empty());
         assert!(report.stdout.contains("Dry run"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_changed_compile_vector_recompiles() {
+        let dir = fixture("compile-vector");
+        let vector = |n: &str| {
+            format!(
+                r#"{{"entry_path":"prompts/orders.prompt.md","operation":"place","vectors":[{{"input":{{"argv":["{n}"]}},"expected":{{"ok":true}}}}]}}"#
+            )
+        };
+        write(&dir.join("test/client-jit/orders.json"), &vector("1"));
+        let mut first = FakeRunner::new(COMPILE_OK, TEST_OK);
+        assert_eq!(
+            adopt(&dir, &["src/orders.py".to_string()], &options(), &mut first).exit,
+            0
+        );
+        write(&dir.join("test/client-jit/orders.json"), &vector("2"));
+        let mut second = FakeRunner::new(COMPILE_OK, TEST_OK);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut second,
+        );
+        assert_eq!(
+            second.calls.len(),
+            2,
+            "a compile vector change invalidates the artifact"
+        );
+        assert!(report.stdout.contains("compile vectors"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_returned_step_that_failed_its_checks_is_named() {
+        let dir = fixture("row-failed");
+        let test = r#"{"ok":false,"rows":[{"test_path":"tests/orders.json","story_path":"user_stories/orders.md","state":"failed","steps":[{"step_id":"1","status":"returned","execution_kind":"local-jit"}]}]}"#;
+        let mut runner = FakeRunner::new(COMPILE_OK, test);
+        let report = adopt(
+            &dir,
+            &["src/orders.py".to_string()],
+            &options(),
+            &mut runner,
+        );
+        assert_eq!(report.exit, 1);
+        assert!(
+            report
+                .stdout
+                .contains("step 1: returned but the Story checks failed"),
+            "{}",
+            report.stdout
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
