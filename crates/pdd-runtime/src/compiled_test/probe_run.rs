@@ -262,6 +262,10 @@ pub fn run_differential_probe(
                     "exhausted".to_string(),
                     ExactValue::Bool(campaign.budget.exhausted),
                 ),
+                (
+                    "scope".to_string(),
+                    ExactValue::String("logical-interpreter-calls".to_string()),
+                ),
             ]),
         ));
         if !skipped.is_empty() {
@@ -920,6 +924,25 @@ fn prompt_observation(exit: i32, text: &str, result: ExactValue) -> Observation 
 }
 
 fn observation_from_prompt_row(row: &ExactValue, step_id: &str) -> Observation {
+    // The raw step outcome is the strongest evidence: it is what the
+    // interpreter actually returned, independent of any check. Capture checks
+    // are only a fallback for runtimes that do not persist step_details.
+    if let Some(details) = row.get("step_details").and_then(ExactValue::as_array) {
+        if let Some(detail) = details
+            .iter()
+            .find(|d| d.get("step_id").and_then(ExactValue::as_str) == Some(step_id))
+        {
+            if let Some(err) = detail.get("error") {
+                if !matches!(err, ExactValue::Null) {
+                    return prompt_observation(1, &stringify_exact_json(err), err.clone());
+                }
+            }
+            if let Some(res) = detail.get("result") {
+                return prompt_observation(0, "", res.clone());
+            }
+        }
+    }
+
     let checks: &[ExactValue] = row
         .get("all_checks")
         .and_then(ExactValue::as_array)
@@ -956,22 +979,6 @@ fn observation_from_prompt_row(row: &ExactValue, step_id: &str) -> Observation {
     }
     if let Some(res) = result {
         return prompt_observation(0, "", res);
-    }
-
-    if let Some(details) = row.get("step_details").and_then(ExactValue::as_array) {
-        if let Some(detail) = details
-            .iter()
-            .find(|d| d.get("step_id").and_then(ExactValue::as_str) == Some(step_id))
-        {
-            if let Some(err) = detail.get("error") {
-                if !matches!(err, ExactValue::Null) {
-                    return prompt_observation(1, &stringify_exact_json(err), err.clone());
-                }
-            }
-            if let Some(res) = detail.get("result") {
-                return prompt_observation(0, "", res.clone());
-            }
-        }
     }
 
     let state = row.get("state").and_then(ExactValue::as_str).unwrap_or("");
@@ -1894,5 +1901,35 @@ mod tests {
             compare_observations(&prompt, &code),
             Classification::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn prompt_row_prefers_the_raw_step_result_over_capture_checks() {
+        let row = exact(
+            r#"{
+              "state": "passed",
+              "step_details": [{"step_id": "probe0", "result": {"sum": 5}}],
+              "all_checks": [
+                {"step_id": "probe0", "target": "result", "path": "", "op": "not_equals", "actual": {"sum": 999}}
+              ]
+            }"#,
+        );
+        let obs = observation_from_prompt_row(&row, "probe0");
+        assert!(same_owned(obs.result, &exact(r#"{"sum": 5}"#)));
+    }
+
+    #[test]
+    fn prompt_row_never_turns_a_missing_actual_into_a_result() {
+        let row = exact(
+            r#"{
+              "state": "not_run",
+              "note": {"code": "no-verdict", "message": "No verdict."},
+              "all_checks": [
+                {"step_id": "probe0", "target": "result", "path": "", "op": "not_equals", "actual": {"missing": true}}
+              ]
+            }"#,
+        );
+        let obs = observation_from_prompt_row(&row, "probe0");
+        assert_eq!(obs.state, ObservationState::Unavailable);
     }
 }
