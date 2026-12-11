@@ -55,13 +55,23 @@ export function executableCandidates(name, env = process.env, platform = process
   if (typeof name !== 'string' || !name) return [];
   // Windows resolves a bare command through PATHEXT; `accessSync` does not.
   // Without this, `python3` only matches an extensionless file, and Python
-  // started from such a copy cannot find its own installation.
+  // started from such a copy cannot find its own installation. CreateProcess
+  // always tries .exe, so an empty PATHEXT still keeps that one.
+  const configured = String(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
   const extensions = platform === 'win32' && !extname(name)
-    ? String(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    ? (configured.length ? configured : ['.EXE'])
     : [''];
-  return isAbsolute(name) ? [name]
-    : name.includes('/') ? [] : String(env.PATH ?? '').split(delimiter).filter(isAbsolute)
-      .flatMap(dir => extensions.map(extension => join(dir, name + extension)));
+  if (isAbsolute(name)) {
+    // Rust and CreateProcess append an extension to an explicit path too.
+    return [name, ...extensions.filter(Boolean).map(extension => name + extension)]
+      .filter((candidate, index, all) => all.indexOf(candidate) === index);
+  }
+  if (name.includes('/')) return [];
+  return String(env.PATH ?? '').split(delimiter)
+    // A quoted PATH entry is a directory, quotes included.
+    .map(dir => dir.replace(/^"(.*)"$/, '$1'))
+    .filter(isAbsolute)
+    .flatMap(dir => extensions.map(extension => join(dir, name + extension)));
 }
 
 export function findExecutable(name, env = process.env, platform = process.platform) {

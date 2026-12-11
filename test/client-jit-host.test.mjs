@@ -819,9 +819,14 @@ test('Windows executable lookup honors PATHEXT and never doubles an extension', 
     [join('/tools/bin', 'python3.EXE'), join('/tools/bin', 'python3.CMD')]);
   assert.deepEqual(executableCandidates('python3.exe', env, 'win32'), [join('/tools/bin', 'python3.exe')]);
   assert.deepEqual(executableCandidates('python3', env, 'linux'), [join('/tools/bin', 'python3')]);
-  // An explicit relative path is not searched; an absolute one is used as written.
+  // An explicit relative path is not searched; an absolute one tries the exact
+  // name first and then the PATHEXT variants, like CreateProcess.
   assert.deepEqual(executableCandidates('./python3', env, 'win32'), []);
-  assert.deepEqual(executableCandidates(join('/opt', 'python3'), env, 'win32'), [join('/opt', 'python3')]);
+  assert.deepEqual(executableCandidates(join('/opt', 'python3'), env, 'win32'),
+    [join('/opt', 'python3'), join('/opt', 'python3.EXE'), join('/opt', 'python3.CMD')]);
+  // An empty PATHEXT still leaves the extension CreateProcess always tries.
+  assert.deepEqual(executableCandidates('python3', { PATH: '/tools', PATHEXT: '' }, 'win32'),
+    [join('/tools', 'python3.EXE')]);
 });
 
 test('Windows Store app-execution aliases are recognized as aliases', () => {
@@ -833,7 +838,9 @@ test('Windows Store app-execution aliases are recognized as aliases', () => {
 
 test('findPython prefers python3 and falls back to python on Windows only', t => {
   const dir = scratch(t);
-  const exe = name => join(dir, process.platform === 'win32' ? name + '.EXE' : name);
+  // The lookup is simulated as Windows, so the fixture names use PATHEXT on
+  // every host; POSIX only needs the execute bit.
+  const exe = name => join(dir, name + '.EXE');
   const env = { PATH: dir, PATHEXT: '.EXE' };
   const python = exe('python'), python3 = exe('python3');
   writeFileSync(python, '');
@@ -850,9 +857,16 @@ test('findPython prefers python3 and falls back to python on Windows only', t =>
 test('findExecutable skips a WindowsApps alias even when the file exists', t => {
   const dir = scratch(t);
   const aliasDir = join(dir, 'Microsoft', 'WindowsApps');
+  const normalDir = join(dir, 'normal');
   mkdirSync(aliasDir, { recursive: true });
-  const name = process.platform === 'win32' ? 'pdd-probe-tool.EXE' : 'pdd-probe-tool';
-  writeFileSync(join(aliasDir, name), '');
-  if (process.platform !== 'win32') chmodSync(join(aliasDir, name), 0o755);
+  mkdirSync(normalDir, { recursive: true });
+  const name = 'pdd-probe-tool.EXE';
+  for (const folder of [aliasDir, normalDir]) {
+    writeFileSync(join(folder, name), '');
+    if (process.platform !== 'win32') chmodSync(join(folder, name), 0o755);
+  }
+  // The same file outside WindowsApps is found, so the null below is the skip.
+  assert.equal(findExecutable('pdd-probe-tool', { PATH: normalDir, PATHEXT: '.EXE' }, 'win32'),
+    join(normalDir, name));
   assert.equal(findExecutable('pdd-probe-tool', { PATH: aliasDir, PATHEXT: '.EXE' }, 'win32'), null);
 });
