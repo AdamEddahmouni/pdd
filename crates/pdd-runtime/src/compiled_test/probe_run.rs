@@ -1228,15 +1228,30 @@ fn save_disagreeing_probes(
             .and_then(ExactValue::as_array)
             .map(|s| s.to_vec())
             .unwrap_or_default();
+        let mut used_ids: BTreeSet<String> = steps
+            .iter()
+            .filter_map(|s| {
+                s.get("step_id")
+                    .and_then(ExactValue::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        let mut next_id = steps.len() + 1;
         let mut added = 0usize;
         for result in &disagreeing {
             let Some(plan) = by_probe.get(result.id.as_str()) else {
                 continue;
             };
+            while used_ids.contains(&format!("probe-{next_id}")) {
+                next_id += 1;
+            }
+            let step_id = format!("probe-{next_id}");
+            next_id += 1;
+            used_ids.insert(step_id.clone());
             let step = ExactValue::Object(vec![
                 (
                     "step_id".to_string(),
-                    ExactValue::String(format!("probe-{}", steps.len() + 1)),
+                    ExactValue::String(step_id),
                 ),
                 (
                     "entry_path".to_string(),
